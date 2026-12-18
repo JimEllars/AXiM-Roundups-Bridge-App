@@ -7,7 +7,7 @@ export interface Env {
   TEMPORAL_REST_URL: string;
   TEMPORAL_API_KEY: string;
   ALLOWED_ORIGIN?: string;
-  API_SECRET: string;
+  API_SECRET?: string;
   ROUNDUPS_API_KEY: string;
   ROUNDUPS_API_URL: string;
   SUPABASE_SERVICE_ROLE_KEY: string;
@@ -16,7 +16,7 @@ export interface Env {
 
 function corsHeaders(request: Request, env: Env): HeadersInit {
   const origin = request.headers.get("Origin");
-  if (!origin || origin !== env.ALLOWED_ORIGIN) {
+  if (!origin || !env.ALLOWED_ORIGIN || origin !== env.ALLOWED_ORIGIN) {
     return {};
   }
 
@@ -24,6 +24,7 @@ function corsHeaders(request: Request, env: Env): HeadersInit {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization, x-idempotency-key, x-axim-trace-id",
+    "Access-Control-Max-Age": "86400",
     Vary: "Origin",
   };
 }
@@ -36,16 +37,32 @@ function response(
   contentType = "application/json",
   extraHeaders: Record<string, string> = {}
 ): Response {
-  return new Response(body, {
+  return new Response(status === 204 ? null : body, {
     status,
     headers: {
       "Content-Type": contentType,
       ...corsHeaders(request, env),
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "*",
-      ...extraHeaders
+      ...extraHeaders,
     },
   });
+}
+
+async function constantTimeEqual(a: string, b: string): Promise<boolean> {
+  if (!a || !b) {
+    return false;
+  }
+  const encoder = new TextEncoder();
+  const [hashA, hashB] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(a)),
+    crypto.subtle.digest("SHA-256", encoder.encode(b)),
+  ]);
+  const bytesA = new Uint8Array(hashA);
+  const bytesB = new Uint8Array(hashB);
+  let diff = 0;
+  for (let i = 0; i < bytesA.length; i++) {
+    diff |= bytesA[i] ^ bytesB[i];
+  }
+  return diff === 0;
 }
 
 async function verifySignature(secret: string, signatureHex: string, payload: string) {
@@ -61,7 +78,7 @@ async function verifySignature(secret: string, signatureHex: string, payload: st
   const hex = Array.from(new Uint8Array(signature))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
-  return hex === signatureHex;
+  return constantTimeEqual(hex, signatureHex);
 }
 
 export default {
@@ -114,16 +131,11 @@ export default {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
-      const allowedOrigin = env.ALLOWED_ORIGIN || "*";
-      if (allowedOrigin !== "*" && request.headers.get("Origin") !== allowedOrigin) {
+      const requestOrigin = request.headers.get("Origin");
+      if (!env.ALLOWED_ORIGIN || !requestOrigin || requestOrigin !== env.ALLOWED_ORIGIN) {
         return responseWithLog(JSON.stringify({ error: "Forbidden" }), 403, request, env);
       }
-      return responseWithLog("", 204, request, env, "application/json", {
-        "Access-Control-Allow-Origin": allowedOrigin,
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization, x-idempotency-key, x-axim-trace-id",
-        "Access-Control-Max-Age": "86400"
-      });
+      return responseWithLog("", 204, request, env);
     }
 
     // Health and Telemetry endpoints
@@ -142,7 +154,18 @@ export default {
       return responseWithLog(JSON.stringify({ error: "Not Found", code: 404 }), 404, request, env, "application/json");
     }
 
-    if (request.headers.get("Authorization") !== `Bearer ${env.API_SECRET}`) {
+    if (!env.API_SECRET) {
+      return responseWithLog(
+        JSON.stringify({ error: "API_SECRET is not configured", code: 503 }),
+        503,
+        request,
+        env,
+        "application/json"
+      );
+    }
+
+    const authHeader = request.headers.get("Authorization") ?? "";
+    if (!(await constantTimeEqual(authHeader, `Bearer ${env.API_SECRET}`))) {
       return responseWithLog(JSON.stringify({ error: "Unauthorized", code: 401 }), 401, request, env, "application/json");
     }
 
