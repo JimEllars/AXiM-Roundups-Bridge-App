@@ -2,3 +2,4 @@ name = "roundups-edge-worker"
 main = "src/index.ts"
 compatibility_date = "2026-08-17"
 workers_dev = true
+keep_vars = true
