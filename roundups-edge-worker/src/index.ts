@@ -170,18 +170,11 @@ export default {
     }
 
     const idempotencyKey = request.headers.get("x-idempotency-key");
-    if (idempotencyKey) {
-      if (idempotencyCache.has(idempotencyKey)) {
-         return responseWithLog(
-            JSON.stringify({ error: "Duplicate request", code: 409, trace_id: traceId }),
-            409, request, env, "application/json"
-         );
-      }
-      idempotencyCache.add(idempotencyKey);
-      if (idempotencyCache.size > 1000) {
-         const first = idempotencyCache.values().next().value;
-         if (first) idempotencyCache.delete(first);
-      }
+    if (idempotencyKey && idempotencyCache.has(idempotencyKey)) {
+      return responseWithLog(
+        JSON.stringify({ error: "Duplicate request", code: 409, trace_id: traceId }),
+        409, request, env, "application/json"
+      );
     }
 
     const clonedRequest = request.clone();
@@ -389,6 +382,14 @@ export default {
       }
     })());
 
+
+    if (idempotencyKey) {
+      idempotencyCache.add(idempotencyKey);
+      if (idempotencyCache.size > 1000) {
+        const first = idempotencyCache.values().next().value;
+        if (first) idempotencyCache.delete(first);
+      }
+    }
 
     return responseWithLog(
       JSON.stringify({ status: "accepted", roundups_job_id: roundupsResult.id, trace_id: traceId }),
