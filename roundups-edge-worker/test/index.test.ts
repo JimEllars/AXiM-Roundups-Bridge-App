@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import worker, { type Env } from "../src/index";
 
 const ctx = { waitUntil() {} } as unknown as ExecutionContext;
@@ -151,5 +151,106 @@ describe("roundups-edge-worker CORS", () => {
     const res = await worker.fetch(req, makeEnv(), ctx);
     expect(res.status).toBe(403);
     expect(res.headers.get("Access-Control-Allow-Origin")).toBeNull();
+  });
+});
+
+describe("roundups-edge-worker idempotency", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function stubSuccessfulTriggerFetch() {
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+
+      if (url.includes("/rest/v1/affiliate_campaigns")) {
+        return new Response(JSON.stringify([{ id: "camp-1", headline: "Test Headline" }]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      if (url === "https://roundups.example/jobs") {
+        return new Response(JSON.stringify({ id: "job-123" }), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      if (url.includes("/rest/v1/roundups_audit_logs")) {
+        return new Response(null, { status: 201 });
+      }
+
+      if (url === "https://temporal.example/trigger") {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  it("does not cache idempotency key on 400 invalid payload so retry also gets 400", async () => {
+    const env = makeEnv({ API_SECRET: "super-secret" });
+    const makeInvalidReq = () =>
+      new Request("https://worker.example/api/v1/roundups/trigger", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer super-secret",
+          "Content-Type": "application/json",
+          "x-idempotency-key": "k1",
+        },
+        body: JSON.stringify({ campaign_id: 123 }),
+      });
+
+    const first = await worker.fetch(makeInvalidReq(), env, ctx);
+    expect(first.status).toBe(400);
+
+    const second = await worker.fetch(makeInvalidReq(), env, ctx);
+    expect(second.status).toBe(400);
+  });
+
+  it("caches idempotency key after a 2xx trigger and returns 409 on immediate repeat", async () => {
+    stubSuccessfulTriggerFetch();
+    const env = makeEnv({ API_SECRET: "super-secret" });
+    const makeValidReq = () =>
+      new Request("https://worker.example/api/v1/roundups/trigger", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer super-secret",
+          "Content-Type": "application/json",
+          "x-idempotency-key": "k2",
+        },
+        body: JSON.stringify({ campaign_id: "camp-1", headline: "Test Headline" }),
+      });
+
+    const first = await worker.fetch(makeValidReq(), env, ctx);
+    expect(first.status).toBeGreaterThanOrEqual(200);
+    expect(first.status).toBeLessThan(300);
+    expect(first.status).toBe(202);
+
+    const second = await worker.fetch(makeValidReq(), env, ctx);
+    expect(second.status).toBe(409);
+  });
+
+  it("succeeds when x-idempotency-key header is omitted", async () => {
+    stubSuccessfulTriggerFetch();
+    const env = makeEnv({ API_SECRET: "super-secret" });
+    const req = new Request("https://worker.example/api/v1/roundups/trigger", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer super-secret",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ campaign_id: "camp-1", headline: "Test Headline" }),
+    });
+
+    const res = await worker.fetch(req, env, ctx);
+    expect(res.status).toBe(202);
   });
 });
